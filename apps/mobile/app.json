@@ -23,7 +23,7 @@
         "backgroundColor": "#F6FAF8"
       },
       "package": "com.willkan.huana",
-      "versionCode": 2
+      "versionCode": 3
     },
     "plugins": [
       "expo-router",

@@ -33,8 +33,12 @@ function extractExampleJsonOutput(prompt: string): unknown {
 }
 
 describe('PARSE_SYSTEM_PROMPT for Chat Completions JSON mode', () => {
-  it('prioritizes an ambiguous purchase number as money while preserving explicit dates and zero', () => {
-    expect(PARSE_SYSTEM_PROMPT).toMatch(/prioritize extracting spending amounts over dates/i);
+  it('recognizes unitless and spoken amounts while preserving dates, quantities, indices and zero', () => {
+    expect(PARSE_SYSTEM_PROMPT).toMatch(/Arabic or Chinese number/);
+    expect(PARSE_SYSTEM_PROMPT).toContain('十七、早餐');
+    expect(PARSE_SYSTEM_PROMPT).toContain('十九蚊半');
+    expect(PARSE_SYSTEM_PROMPT).toContain('十八瓶');
+    expect(PARSE_SYSTEM_PROMPT).toContain('第十八项');
     expect(PARSE_SYSTEM_PROMPT).toContain('7.4购物');
     expect(PARSE_SYSTEM_PROMPT).toContain('740 fen');
     expect(PARSE_SYSTEM_PROMPT).toContain('7月4日');

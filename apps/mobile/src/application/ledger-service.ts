@@ -144,7 +144,7 @@ export class LedgerService {
     const request: ParseRequest = {
       contract_version: CONTRACT_VERSION,
       request_id: claimed.clientRequestId,
-      raw_text: raw.rawText,
+      raw_text: raw.revisedText ?? raw.rawText,
       submitted_at: raw.submittedAt,
       timezone: raw.timezone,
       local_date: raw.localDate,
@@ -170,85 +170,57 @@ export class LedgerService {
     try {
       response = await this.transport.parse(request);
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'transport failure';
-      this.repo.markJobFailed(jobId, nowIso, 'provider_error', message, true);
-      this.repo.updateRawInputLifecycle(raw.id, 'parse_failed', nowIso, {
-        parseErrorCategory: 'provider_error',
-        parseErrorMessage: message,
+      this.repo.finishParseAttempt(claimed, nowIso, {
+        type: 'failed',
+        category: 'provider_error',
+        message: error instanceof Error ? error.message : 'transport failure',
+        retryable: true,
       });
       return;
     }
 
-    // Reject mismatched request_id (out-of-order / wrong attachment).
     if (response.request_id !== claimed.clientRequestId) {
-      this.repo.markJobFailed(
-        jobId,
-        nowIso,
-        'model_output_invalid',
-        'response request_id mismatch',
-        false,
-      );
-      this.repo.updateRawInputLifecycle(raw.id, 'parse_failed', nowIso, {
-        parseErrorCategory: 'model_output_invalid',
-        parseErrorMessage: 'response request_id mismatch',
+      this.repo.finishParseAttempt(claimed, nowIso, {
+        type: 'failed',
+        category: 'model_output_invalid',
+        message: 'response request_id mismatch',
+        retryable: false,
       });
       return;
     }
 
     if (response.status === 'error') {
-      const retryable = ['provider_error', 'rate_limited', 'timeout'].includes(
-        response.error_category,
-      );
-      this.repo.markJobFailed(jobId, nowIso, response.error_category, response.message, retryable);
-      this.repo.updateRawInputLifecycle(raw.id, 'parse_failed', nowIso, {
-        parseErrorCategory: response.error_category,
-        parseErrorMessage: response.message,
+      this.repo.finishParseAttempt(claimed, nowIso, {
+        type: 'failed',
+        category: response.error_category,
+        message: response.message,
+        retryable: ['provider_error', 'rate_limited', 'timeout'].includes(response.error_category),
       });
       return;
     }
 
     const validation = validateCandidateList(response.records, raw.timezone);
     if (!validation.ok) {
-      this.repo.markJobFailed(
-        jobId,
-        nowIso,
-        'model_output_invalid',
-        validation.issues.map((i) => i.message).join('; '),
-        false,
-      );
-      this.repo.updateRawInputLifecycle(raw.id, 'parse_failed', nowIso, {
-        parseErrorCategory: 'model_output_invalid',
-        parseErrorMessage: validation.issues.map((i) => i.message).join('; '),
-        candidatesJson: JSON.stringify(response.records),
+      this.repo.finishParseAttempt(claimed, nowIso, {
+        type: 'failed',
+        category: 'model_output_invalid',
+        message: validation.issues.map((issue) => issue.message).join('; '),
+        retryable: false,
+        records: response.records,
       });
       return;
     }
 
-    if (response.records.length === 0) {
-      this.repo.updateRawInputLifecycle(raw.id, 'parse_failed', nowIso, {
-        parseErrorCategory: 'no_records',
-        parseErrorMessage: '没有从这段原文中整理出消费记录，请重新整理',
-        candidatesJson: '[]',
-      });
-      this.repo.markJobSucceeded(jobId, nowIso);
-      return;
-    }
-
-    if (raw.confirmMode === 'confirm_before_post') {
-      this.repo.updateRawInputLifecycle(raw.id, 'pending_confirm', nowIso, {
-        candidatesJson: JSON.stringify(response.records),
-      });
-      this.repo.markJobSucceeded(jobId, nowIso);
-      return;
-    }
-
-    this.repo.postCandidateList({
-      rawInputId: raw.id,
-      records: response.records,
-      now: nowIso,
-      lifecycle: 'posted',
-    });
-    this.repo.markJobSucceeded(jobId, nowIso);
+    this.repo.finishParseAttempt(
+      claimed,
+      nowIso,
+      response.records.length === 0
+        ? { type: 'empty' }
+        : {
+            type: raw.confirmMode === 'confirm_before_post' ? 'confirmed_later' : 'post',
+            records: response.records,
+          },
+    );
   }
 
   /** Resume all eligible jobs (startup / foreground). */
@@ -297,15 +269,15 @@ export class LedgerService {
     });
   }
 
-  retryParse(rawInputId: string): void {
-    const job = this.repo.getParseJobByRawInputId(rawInputId);
-    if (!job) throw new Error('parse job not found');
-    const now = new Date().toISOString();
-    this.repo.resetJobForUserRetry(job.id, now);
-    this.repo.updateRawInputLifecycle(rawInputId, 'pending_parse', now, {
-      parseErrorCategory: null,
-      parseErrorMessage: null,
-    });
+  reviseAndRetryParse(rawInputId: string, revisedText: string): void {
+    const text = revisedText.trim();
+    if (!text || text.length > 4000) throw new Error('请填写 1 到 4000 字的记录');
+    this.repo.reviseFailedInput(
+      rawInputId,
+      text,
+      this.ids.createId('req'),
+      new Date().toISOString(),
+    );
   }
 
   softDeleteFailedRawInput(rawInputId: string): void {

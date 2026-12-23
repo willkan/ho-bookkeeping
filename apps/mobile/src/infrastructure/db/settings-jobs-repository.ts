@@ -188,13 +188,42 @@ export class SettingsJobsRepository extends AiUsageRepository {
     );
   }
 
-  resetJobForUserRetry(jobId: string, nowIso: string): void {
-    this.db.run(
-      `UPDATE parse_jobs
-     SET status = 'pending', next_eligible_at = ?, last_error_category = NULL,
-         last_error_message = NULL, updated_at = ?
-     WHERE id = ?`,
-      [nowIso, nowIso, jobId],
+  reviseFailedInput(rawInputId: string, text: string, requestId: string, now: string): void {
+    this.db.withTransaction(() => {
+      const revised = this.db.run(
+        `UPDATE raw_inputs
+         SET revised_text = ?, lifecycle_status = 'pending_parse', candidates_json = NULL,
+             parse_error_category = NULL, parse_error_message = NULL, updated_at = ?
+         WHERE id = ? AND deleted_at IS NULL AND lifecycle_status = 'parse_failed'
+           AND COALESCE(revised_text, raw_text) <> ?`,
+        [text, now, rawInputId, text],
+      );
+      if (revised.changes !== 1) throw new Error('请修改仍待处理的记录后再提交');
+
+      const reset = this.db.run(
+        `UPDATE parse_jobs
+         SET status = 'pending', attempts = 0, next_eligible_at = ?, client_request_id = ?,
+             last_error_category = NULL, last_error_message = NULL, model_version = NULL,
+             provider_host = NULL, config_revision = NULL, updated_at = ?
+         WHERE raw_input_id = ?`,
+        [now, requestId, now, rawInputId],
+      );
+      if (reset.changes !== 1) throw new Error('找不到这条记录的整理任务');
+    });
+  }
+
+  protected isCurrentParseClaim(claim: ParseJob): boolean {
+    // Acquire the SQLite write lock before accepting a result from this claim.
+    return (
+      this.db.run(
+        `UPDATE parse_jobs SET updated_at = updated_at
+       WHERE id = ? AND status = 'running' AND client_request_id = ? AND attempts = ?
+         AND EXISTS (
+           SELECT 1 FROM raw_inputs
+           WHERE id = parse_jobs.raw_input_id AND deleted_at IS NULL
+         )`,
+        [claim.id, claim.clientRequestId, claim.attempts],
+      ).changes === 1
     );
   }
 

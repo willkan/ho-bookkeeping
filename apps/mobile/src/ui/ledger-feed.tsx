@@ -90,6 +90,7 @@ const PendingRow = memo(function PendingRow({
       : viewStatus === 'pending_confirm'
         ? 'confirm'
         : 'danger';
+  const inputText = raw.revisedText ?? raw.rawText;
   const actionable = viewStatus !== 'pending_parse';
   const failureReason =
     viewStatus === 'parse_failed'
@@ -101,12 +102,12 @@ const PendingRow = memo(function PendingRow({
       disabled={!actionable}
       onPress={() => (viewStatus === 'pending_confirm' ? onOpen(raw.id) : onRetry(raw.id))}
       accessibilityRole={actionable ? 'button' : undefined}
-      accessibilityLabel={`${raw.rawText}，${label}${failureReason ? `，原因：${failureReason}` : ''}`}
-      accessibilityHint={viewStatus === 'parse_failed' ? '轻点重新整理或删除原文' : undefined}
+      accessibilityLabel={`${inputText}，${label}${failureReason ? `，原因：${failureReason}` : ''}`}
+      accessibilityHint={viewStatus === 'parse_failed' ? '轻点修改后重新整理或删除原文' : undefined}
     >
       <View style={styles.rowText}>
         <Text style={typography.body} numberOfLines={2}>
-          {raw.rawText}
+          {inputText}
         </Text>
         {failureReason ? (
           <Text style={styles.failureReason} numberOfLines={2}>

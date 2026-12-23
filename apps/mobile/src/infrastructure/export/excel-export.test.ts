@@ -7,6 +7,7 @@ const snapshot = {
     {
       id: 'ri_1',
       rawText: '午饭100',
+      revisedText: null,
       submittedAt: '2026-07-16T12:00:00.000Z',
       timezone: 'Asia/Shanghai',
       localDate: '2026-07-16',

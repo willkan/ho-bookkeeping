@@ -1,5 +1,5 @@
 import type { CandidateRecord } from '@bookkeeping/contracts';
-import type { ConsumptionRecord, LifecycleStatus, TagSource } from '../../domain/types';
+import type { ConsumptionRecord, LifecycleStatus, ParseJob, TagSource } from '../../domain/types';
 import { mapConsumption, type ConsumptionRow } from './mappers';
 import { TagModeRepository } from './tag-mode-repository';
 import type { WeChatCsvRecord } from '../../application/wechat-csv';
@@ -7,6 +7,17 @@ import type { WeChatCsvRecord } from '../../application/wechat-csv';
 function escapeLikePattern(value: string): string {
   return value.replace(/[\\%_]/g, '\\$&');
 }
+
+export type ParseOutcome =
+  | {
+      type: 'failed';
+      category: string;
+      message: string;
+      retryable: boolean;
+      records?: CandidateRecord[];
+    }
+  | { type: 'empty' }
+  | { type: 'confirmed_later' | 'post'; records: CandidateRecord[] };
 
 export class ConsumptionRepository extends TagModeRepository {
   /** One atomic posting of a locally validated, already classified CSV. */
@@ -170,6 +181,42 @@ export class ConsumptionRepository extends TagModeRepository {
     return mapConsumption(row, tags);
   }
 
+  finishParseAttempt(claim: ParseJob, now: string, outcome: ParseOutcome): void {
+    this.db.withTransaction(() => {
+      if (!this.isCurrentParseClaim(claim)) return;
+
+      if (outcome.type === 'failed') {
+        this.markJobFailed(claim.id, now, outcome.category, outcome.message, outcome.retryable);
+        this.updateRawInputLifecycle(claim.rawInputId, 'parse_failed', now, {
+          parseErrorCategory: outcome.category,
+          parseErrorMessage: outcome.message,
+          ...(outcome.records && { candidatesJson: JSON.stringify(outcome.records) }),
+        });
+        return;
+      }
+
+      if (outcome.type === 'empty') {
+        this.updateRawInputLifecycle(claim.rawInputId, 'parse_failed', now, {
+          parseErrorCategory: 'no_records',
+          parseErrorMessage: '没有提取到消费记录，可以修改文字后重新整理',
+          candidatesJson: '[]',
+        });
+      } else if (outcome.type === 'confirmed_later') {
+        this.updateRawInputLifecycle(claim.rawInputId, 'pending_confirm', now, {
+          candidatesJson: JSON.stringify(outcome.records),
+        });
+      } else {
+        this.insertCandidateList({
+          rawInputId: claim.rawInputId,
+          records: outcome.records,
+          now,
+          lifecycle: 'posted',
+        });
+      }
+      this.markJobSucceeded(claim.id, now);
+    });
+  }
+
   /** Atomically post the whole flat proposal list or none. */
   postCandidateList(input: {
     rawInputId: string;
@@ -177,88 +224,95 @@ export class ConsumptionRepository extends TagModeRepository {
     now: string;
     lifecycle: LifecycleStatus;
   }): ConsumptionRecord[] {
-    return this.db.withTransaction(() => {
-      const raw = this.getRawInput(input.rawInputId);
-      if (!raw) throw new Error('raw input missing');
-      if (raw.deletedAt) return [];
-      const existing = this.listConsumptionByRawInput(input.rawInputId);
-      if (raw.lifecycleStatus === 'posted' && existing.length > 0) return existing;
+    return this.db.withTransaction(() => this.insertCandidateList(input));
+  }
 
-      const created: ConsumptionRecord[] = [];
-      for (const [sourceSequence, candidate] of input.records.entries()) {
-        const recordId = this.ids.createId('cr');
-        this.db.run(
-          `INSERT INTO consumption_records (
-            id, raw_input_id, source_sequence, direction, merchant, note, occurred_at, timezone,
-            local_date, currency, list_price_minor, actual_cost_minor, discount_minor,
-            mode_id, include_in_mode_stats, manually_edited, created_at, updated_at, deleted_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'CNY', ?, ?, ?, ?, ?, 0, ?, ?, NULL)`,
-          [
-            recordId,
-            input.rawInputId,
-            sourceSequence,
-            candidate.direction,
-            candidate.merchant,
-            candidate.note,
-            candidate.occurred_at,
-            candidate.timezone,
-            candidate.local_date,
-            candidate.list_price_minor,
-            candidate.actual_cost_minor,
-            candidate.discount_minor,
-            raw.modeIdSnapshot,
-            raw.includeInModeStats ? 1 : 0,
-            input.now,
-            input.now,
-          ],
-        );
+  private insertCandidateList(input: {
+    rawInputId: string;
+    records: CandidateRecord[];
+    now: string;
+    lifecycle: LifecycleStatus;
+  }): ConsumptionRecord[] {
+    const raw = this.getRawInput(input.rawInputId);
+    if (!raw) throw new Error('raw input missing');
+    if (raw.deletedAt) return [];
+    const existing = this.listConsumptionByRawInput(input.rawInputId);
+    if (raw.lifecycleStatus === 'posted' && existing.length > 0) return existing;
 
-        for (const snap of raw.defaultTagsSnapshot) {
-          const tagId =
-            snap.tagId ??
-            this.ensureTag({
-              id: this.ids.createId('tag'),
-              type: snap.type,
-              name: snap.name,
-              now: input.now,
-            }).id;
-          this.db.run(
-            `INSERT OR IGNORE INTO consumption_record_tags
-             (consumption_record_id, tag_id, source) VALUES (?, ?, 'mode_default')`,
-            [recordId, tagId],
-          );
-        }
-        for (const candidateTag of candidate.tags) {
-          let tagId = candidateTag.existing_tag_id ?? null;
-          if (tagId) {
-            const tag = this.getTag(tagId);
-            if (!tag || tag.deletedAt || tag.mergedIntoTagId) tagId = null;
-          }
-          tagId ??= this.ensureTag({
+    const created: ConsumptionRecord[] = [];
+    for (const [sourceSequence, candidate] of input.records.entries()) {
+      const recordId = this.ids.createId('cr');
+      this.db.run(
+        `INSERT INTO consumption_records (
+          id, raw_input_id, source_sequence, direction, merchant, note, occurred_at, timezone,
+          local_date, currency, list_price_minor, actual_cost_minor, discount_minor,
+          mode_id, include_in_mode_stats, manually_edited, created_at, updated_at, deleted_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'CNY', ?, ?, ?, ?, ?, 0, ?, ?, NULL)`,
+        [
+          recordId,
+          input.rawInputId,
+          sourceSequence,
+          candidate.direction,
+          candidate.merchant,
+          candidate.note,
+          candidate.occurred_at,
+          candidate.timezone,
+          candidate.local_date,
+          candidate.list_price_minor,
+          candidate.actual_cost_minor,
+          candidate.discount_minor,
+          raw.modeIdSnapshot,
+          raw.includeInModeStats ? 1 : 0,
+          input.now,
+          input.now,
+        ],
+      );
+
+      for (const snap of raw.defaultTagsSnapshot) {
+        const tagId =
+          snap.tagId ??
+          this.ensureTag({
             id: this.ids.createId('tag'),
-            type: candidateTag.type,
-            name: candidateTag.name,
+            type: snap.type,
+            name: snap.name,
             now: input.now,
           }).id;
-          this.db.run(
-            `INSERT OR IGNORE INTO consumption_record_tags
-             (consumption_record_id, tag_id, source) VALUES (?, ?, 'ai')`,
-            [recordId, tagId],
-          );
-        }
-        const record = this.getConsumptionRecord(recordId);
-        if (record) created.push(record);
+        this.db.run(
+          `INSERT OR IGNORE INTO consumption_record_tags
+           (consumption_record_id, tag_id, source) VALUES (?, ?, 'mode_default')`,
+          [recordId, tagId],
+        );
       }
+      for (const candidateTag of candidate.tags) {
+        let tagId = candidateTag.existing_tag_id ?? null;
+        if (tagId) {
+          const tag = this.getTag(tagId);
+          if (!tag || tag.deletedAt || tag.mergedIntoTagId) tagId = null;
+        }
+        tagId ??= this.ensureTag({
+          id: this.ids.createId('tag'),
+          type: candidateTag.type,
+          name: candidateTag.name,
+          now: input.now,
+        }).id;
+        this.db.run(
+          `INSERT OR IGNORE INTO consumption_record_tags
+           (consumption_record_id, tag_id, source) VALUES (?, ?, 'ai')`,
+          [recordId, tagId],
+        );
+      }
+      const record = this.getConsumptionRecord(recordId);
+      if (record) created.push(record);
+    }
 
-      this.db.run(
-        `UPDATE raw_inputs
-         SET lifecycle_status = ?, candidates_json = ?, parse_error_category = NULL,
-             parse_error_message = NULL, updated_at = ?
-         WHERE id = ?`,
-        [input.lifecycle, JSON.stringify(input.records), input.now, input.rawInputId],
-      );
-      return created;
-    });
+    this.db.run(
+      `UPDATE raw_inputs
+       SET lifecycle_status = ?, candidates_json = ?, parse_error_category = NULL,
+           parse_error_message = NULL, updated_at = ?
+       WHERE id = ?`,
+      [input.lifecycle, JSON.stringify(input.records), input.now, input.rawInputId],
+    );
+    return created;
   }
 
   softDeleteConsumption(id: string, now: string): void {

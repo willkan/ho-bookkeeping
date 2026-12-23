@@ -458,6 +458,105 @@ describe('ledger state machine / tracer bullet', () => {
     expect(recordsForDate(service, '2026-07-16')).toHaveLength(0);
   });
 
+  it('persists edited parse text on the same failed input and retries under a new request ID', async () => {
+    const { service, repo, db } = setup((request) => ({
+      contract_version: CONTRACT_VERSION,
+      request_id: request.request_id,
+      status: 'ok',
+      records: request.raw_text === '午餐实付18元' ? [expense('餐馆', 18)] : [],
+    }));
+    const { rawInput, job } = await service.submitRawInput({
+      rawText: '午餐十八',
+      timezone: 'Asia/Shanghai',
+      localDate: '2026-07-16',
+    });
+    await service.processEligibleJobs();
+    service.reviseAndRetryParse(rawInput.id, '  午餐实付18元  ');
+
+    expect(repo.getRawInput(rawInput.id)).toMatchObject({
+      rawText: '午餐十八',
+      revisedText: '午餐实付18元',
+      lifecycleStatus: 'pending_parse',
+      parseErrorCategory: null,
+    });
+    expect(repo.getParseJob(job.id)).toMatchObject({ status: 'pending', attempts: 0 });
+    expect(repo.getParseJob(job.id)?.clientRequestId).not.toBe(job.clientRequestId);
+
+    await service.processEligibleJobs();
+    expect(repo.getRawInput(rawInput.id)?.lifecycleStatus).toBe('posted');
+    expect(repo.getParseJob(job.id)?.status).toBe('succeeded');
+    expect(recordsForDate(service, '2026-07-16')).toMatchObject([{ actualCostMinor: 1800 }]);
+    db.close();
+  });
+
+  it('rejects blank, unchanged, and non-failed input edits', async () => {
+    const { service, repo, db } = setup((request) => ({
+      contract_version: CONTRACT_VERSION,
+      request_id: request.request_id,
+      status: 'ok',
+      records: [],
+    }));
+    const { rawInput, job } = await service.submitRawInput({
+      rawText: '午餐十八',
+      timezone: 'Asia/Shanghai',
+      localDate: '2026-07-16',
+    });
+    expect(() => service.reviseAndRetryParse(rawInput.id, '午餐实付18元')).toThrow();
+    await service.processEligibleJobs();
+
+    expect(() => service.reviseAndRetryParse(rawInput.id, '  ')).toThrow();
+    expect(() => service.reviseAndRetryParse(rawInput.id, '  午餐十八  ')).toThrow();
+    expect(repo.getParseJob(job.id)).toMatchObject({
+      status: 'succeeded',
+      clientRequestId: job.clientRequestId,
+    });
+    expect(repo.getRawInput(rawInput.id)).toMatchObject({
+      lifecycleStatus: 'parse_failed',
+      revisedText: null,
+    });
+    db.close();
+  });
+
+  it('ignores an earlier in-flight attempt after a user edits the failed input', async () => {
+    const makeResponse = (requestId: string, amount: number) => ({
+      contract_version: CONTRACT_VERSION,
+      request_id: requestId,
+      status: 'ok' as const,
+      records: [expense('餐馆', amount)],
+    });
+    let resolvePrevious: (value: ReturnType<typeof makeResponse>) => void = () => {
+      throw new Error('previous request did not start');
+    };
+    const previous = new Promise<ReturnType<typeof makeResponse>>((resolve) => {
+      resolvePrevious = resolve;
+    });
+    const { service, repo, db } = setup((request) => {
+      if (request.raw_text === '午餐实付18元') return makeResponse(request.request_id, 18);
+      return previous;
+    });
+    const { rawInput, job } = await service.submitRawInput({
+      rawText: '午餐十八',
+      timezone: 'Asia/Shanghai',
+      localDate: '2026-07-16',
+      submittedAt: '2026-07-16T09:00:00.000Z',
+    });
+
+    // Seed the same state as an automatic retry of a previously failed attempt.
+    repo.updateRawInputLifecycle(rawInput.id, 'parse_failed', rawInput.submittedAt);
+    const olderAttempt = service.processJob(job.id);
+    expect(repo.getParseJob(job.id)?.status).toBe('running');
+
+    service.reviseAndRetryParse(rawInput.id, '午餐实付18元');
+    resolvePrevious(makeResponse(job.clientRequestId, 80));
+    await olderAttempt;
+    expect(repo.getRawInput(rawInput.id)?.lifecycleStatus).toBe('pending_parse');
+    expect(recordsForDate(service, '2026-07-16')).toHaveLength(0);
+
+    await service.processEligibleJobs();
+    expect(recordsForDate(service, '2026-07-16')).toMatchObject([{ actualCostMinor: 1800 }]);
+    db.close();
+  });
+
   it('keeps a successful empty proposal visible as a recoverable parse failure', async () => {
     const { service, repo } = setup((request) => ({
       contract_version: CONTRACT_VERSION,

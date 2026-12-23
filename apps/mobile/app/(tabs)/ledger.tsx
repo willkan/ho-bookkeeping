@@ -146,41 +146,9 @@ export default function LedgerHomeScreen() {
 
   const retryPending = useCallback(
     (rawInputId: string) => {
-      if (!service) return;
-      const raw = service.getRawInput(rawInputId);
-      Alert.alert('这次输入还没有整理成功', raw?.parseErrorMessage ?? '可以重新整理一次。', [
-        { text: '稍后处理', style: 'cancel' },
-        {
-          text: '删除原文',
-          style: 'destructive',
-          onPress: () => {
-            Alert.alert(
-              '删除这条失败原文？',
-              '删除后将从待处理区移除，晚到的解析结果也不会入账。',
-              [
-                { text: '取消', style: 'cancel' },
-                {
-                  text: '确认删除',
-                  style: 'destructive',
-                  onPress: () => {
-                    service.softDeleteFailedRawInput(rawInputId);
-                    void refresh();
-                  },
-                },
-              ],
-            );
-          },
-        },
-        {
-          text: '重新整理',
-          onPress: () => {
-            service.retryParse(rawInputId);
-            void refresh();
-          },
-        },
-      ]);
+      router.push(`/retry/${encodeURIComponent(rawInputId)}` as Href);
     },
-    [refresh, service],
+    [router],
   );
 
   if (!ready || !service) {

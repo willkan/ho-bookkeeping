@@ -15,6 +15,7 @@ import type {
 export type RawInputRow = {
   id: string;
   raw_text: string;
+  revised_text: string | null;
   submitted_at: string;
   timezone: string;
   local_date: string;
@@ -88,6 +89,7 @@ export function mapRawInput(row: RawInputRow): RawInput {
   return {
     id: row.id,
     rawText: row.raw_text,
+    revisedText: row.revised_text,
     submittedAt: row.submitted_at,
     timezone: row.timezone,
     localDate: row.local_date,

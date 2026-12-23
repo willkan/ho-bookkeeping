@@ -7,6 +7,7 @@ function raw(id: string, lifecycleStatus: RawInput['lifecycleStatus']): RawInput
   return {
     id,
     rawText: id,
+    revisedText: null,
     submittedAt: '2026-07-16T10:00:00.000Z',
     timezone: 'Asia/Shanghai',
     localDate: '2026-07-16',

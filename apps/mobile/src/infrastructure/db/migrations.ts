@@ -484,6 +484,11 @@ CREATE UNIQUE INDEX idx_monthly_budget_active
   ON monthly_budgets ((1)) WHERE deleted_at IS NULL;
 `,
   },
+  {
+    version: 13,
+    sql: `ALTER TABLE raw_inputs ADD COLUMN revised_text TEXT NULL
+      CHECK (revised_text IS NULL OR length(trim(revised_text)) BETWEEN 1 AND 4000);`,
+  },
 ];
 
 export function migrate(db: SqliteDatabase): void {

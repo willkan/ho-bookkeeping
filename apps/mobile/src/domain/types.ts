@@ -50,6 +50,7 @@ export interface ModeTagSnapshot {
 export interface RawInput {
   id: string;
   rawText: string;
+  revisedText: string | null;
   submittedAt: string;
   timezone: string;
   localDate: string;

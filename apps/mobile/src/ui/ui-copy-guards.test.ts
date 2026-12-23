@@ -32,13 +32,18 @@ describe('UI product-copy guards', () => {
     expect(feed).toContain("name: 'delete', label: '撤销账单'");
   });
 
-  it('failed raw inputs show their reason and offer confirmed soft deletion', () => {
+  it('failed raw inputs open the edit-and-retry flow and offer confirmed soft deletion', () => {
     const route = readFileSync(join(APP_ROOT, 'app/(tabs)/ledger.tsx'), 'utf8');
+    const retryRoute = readFileSync(join(APP_ROOT, 'app/retry/[id].tsx'), 'utf8');
+    const editor = readFileSync(join(APP_ROOT, 'src/ui/retry-input-editor.tsx'), 'utf8');
     const feed = readFileSync(join(APP_ROOT, 'src/ui/ledger-feed.tsx'), 'utf8');
     expect(feed).toContain('raw.parseErrorMessage');
-    expect(route).toContain("text: '删除原文'");
-    expect(route).toContain("'删除这条失败原文？'");
-    expect(route).toContain('service.softDeleteFailedRawInput(rawInputId)');
+    expect(route).toContain('/retry/');
+    expect(retryRoute).toContain('initialText={raw.revisedText ?? raw.rawText}');
+    expect(retryRoute).toContain('service.reviseAndRetryParse(raw.id, text)');
+    expect(editor).toContain('disabled={trimmed.length === 0 || trimmed === initialText}');
+    expect(editor).toContain("'删除这条失败原文？'");
+    expect(retryRoute).toContain('service.softDeleteFailedRawInput(raw.id)');
   });
 
   it('record submit uses a non-blocking acknowledgement and never awaits queue execution', () => {
